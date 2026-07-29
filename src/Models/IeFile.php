@@ -11,8 +11,8 @@ class IeFile extends Model
     protected $table = 'ie_files';
 
     protected $fillable = [
-        'type','direction','status','disk','path','original_name','size',
-        'total_rows','success_rows','failed_rows','options','user_id',
+        'type','direction','status','disk','path','original_name','mimetype','size',
+        'total_rows','success_rows','failed_rows','error_message','options','user_id',
     ];
 
     protected $casts = [

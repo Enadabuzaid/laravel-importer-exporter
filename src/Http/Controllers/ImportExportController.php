@@ -17,6 +17,23 @@ use Illuminate\Support\Facades\Storage;
  */
 class ImportExportController extends Controller
 {
+    /**
+     * MIME types browsers and operating systems commonly report for a .csv file.
+     */
+    private const CSV_MIME_TYPES = [
+        'text/csv',
+        'text/plain',
+        'text/comma-separated-values',
+        'application/csv',
+        'application/vnd.ms-excel',
+        'application/octet-stream',
+    ];
+
+    /**
+     * Byte sequence Excel and friends prepend when saving CSV as "UTF-8 with BOM".
+     */
+    private const UTF8_BOM = "\xEF\xBB\xBF";
+
     public function template(string $type)
     {
         $importer = $this->resolveImporter($type);
@@ -35,14 +52,15 @@ class ImportExportController extends Controller
     {
         $request->validate([
             'type' => ['required','string'],
-            'file' => ['required','file','mimetypes:text/plain,text/csv'],
+            'file' => ['required','file','mimetypes:'.implode(',', self::CSV_MIME_TYPES)],
         ]);
 
         $type = $request->string('type')->toString();
         abort_unless($this->resolveImporter($type), 422, "Importer for [$type] is not registered.");
 
         $disk = config('importer-exporter.disk');
-        $storedPath = $request->file('file')->store('ie/imports', $disk);
+        $upload = $request->file('file');
+        $storedPath = $upload->store('ie/imports', $disk);
 
         $file = IeFile::create([
             'type'          => $type,
@@ -50,17 +68,29 @@ class ImportExportController extends Controller
             'status'        => 'uploaded',
             'disk'          => $disk,
             'path'          => $storedPath,
-            'original_name' => $request->file('file')->getClientOriginalName(),
-            'size'          => $request->file('file')->getSize(),
+            'original_name' => $upload->getClientOriginalName(),
+            'mimetype'      => $upload->getClientMimeType(),
+            'size'          => $upload->getSize(),
             'user_id'       => optional($request->user())->id,
         ]);
 
         // V1: just mark as queued; processing job comes next step
         // dispatch(new \Enadstack\ImporterExporter\Jobs\ProcessImportJob($file->id));
         //$file->update(['status' => 'queued']);
-        $this->processNow($file);
+        try {
+            $this->processNow($file);
+        } catch (\Throwable $e) {
+            $this->failFile($file, $e->getMessage());
+        }
 
-        return response()->json(['id' => $file->id, 'status' => $file->status], 201);
+        return response()->json([
+            'id'            => $file->id,
+            'status'        => $file->status,
+            'total_rows'    => $file->total_rows,
+            'success_rows'  => $file->success_rows,
+            'failed_rows'   => $file->failed_rows,
+            'error_message' => $file->error_message,
+        ], 201);
     }
 
     public function export(Request $request, string $type)
@@ -93,7 +123,7 @@ class ImportExportController extends Controller
             fwrite($stream, "\xEF\xBB\xBF");
 
             // header row
-            fputcsv($stream, $headers);
+            fputcsv($stream, $headers, ',', '"', '\\');
 
             $total = 0;
             $ok = 0;
@@ -106,7 +136,7 @@ class ImportExportController extends Controller
                     return is_scalar($v) || $v === null ? $v : (string)$v;
                 }, $row);
 
-                fputcsv($stream, $row);
+                fputcsv($stream, $row, ',', '"', '\\');
                 $total++;
                 $ok++;
             }
@@ -197,32 +227,65 @@ class ImportExportController extends Controller
     {
         $importer = $this->resolveImporter($file->type);
         if (!$importer || !method_exists($importer, 'headers')) {
-            $file->update(['status' => 'failed']);
+            $this->failFile($file, "Importer for [{$file->type}] is not registered.");
             return;
         }
 
         $disk = config('importer-exporter.disk');
         $stream = Storage::disk($disk)->readStream($file->path);
         if (!$stream) {
-            $file->update(['status' => 'failed']);
+            $this->failFile($file, 'The uploaded file could not be read from the storage disk.');
             return;
         }
 
         // Header row
-        $headers = fgetcsv($stream);
-        $expected = $importer->headers();
-        if ($headers !== $expected) {
+        $rawHeaders = $this->readCsvRow($stream);
+        if ($rawHeaders === false || $this->isBlankRow($rawHeaders)) {
             fclose($stream);
-            $file->update(['status' => 'failed']);
+            $this->failFile($file, 'The file is empty. A header row is required.');
+            return;
+        }
+
+        $expected = $importer->headers();
+        $headers = $this->normalizeHeaders($rawHeaders, $expected);
+        $missing = array_values(array_diff($expected, $headers));
+
+        if ($missing) {
+            fclose($stream);
+            $this->failFile($file, sprintf(
+                'Header mismatch. Missing column(s): %s. Expected: %s. Found: %s.',
+                implode(', ', $missing),
+                implode(', ', $expected),
+                implode(', ', $headers)
+            ));
             return;
         }
 
         $total = $ok = $fail = 0;
         $rowIndex = 2; // CSV row number (including header)
 
-        while (($row = fgetcsv($stream)) !== false) {
-            $assoc = array_combine($headers, array_map(fn($v) => $v === '' ? null : $v, $row));
+        while (($row = $this->readCsvRow($stream)) !== false) {
+            // Trailing newlines and separator lines produce a single null cell.
+            if ($this->isBlankRow($row)) {
+                continue;
+            }
+
             $total++;
+
+            if (count($row) !== count($headers)) {
+                $file->rows()->create([
+                    'file_id'      => $file->id,
+                    'row_index'    => $rowIndex++,
+                    'payload'      => ['raw' => $row],
+                    'status'       => 'failed',
+                    'message'      => sprintf('Expected %d columns, found %d.', count($headers), count($row)),
+                    'processed_at' => now(),
+                ]);
+                $fail++;
+                continue;
+            }
+
+            $assoc = array_combine($headers, array_map(fn($v) => ($v === '' || $v === null) ? null : $v, $row));
 
             // Optional validation if your importer has rules()
             $errors = null;
@@ -276,11 +339,78 @@ class ImportExportController extends Controller
         fclose($stream);
 
         $file->update([
-            'status'       => $fail === 0 ? 'completed' : ($ok > 0 ? 'partial' : 'failed'),
-            'total_rows'   => $total,
-            'success_rows' => $ok,
-            'failed_rows'  => $fail,
+            'status'        => $fail === 0 ? 'completed' : ($ok > 0 ? 'partial' : 'failed'),
+            'total_rows'    => $total,
+            'success_rows'  => $ok,
+            'failed_rows'   => $fail,
+            'error_message' => $total === 0 ? 'The file contains a header row but no data rows.' : null,
         ]);
+    }
+
+    /**
+     * Mark the whole file as failed and record why, so the UI can show a reason
+     * instead of a bare "failed" status.
+     */
+    protected function failFile(IeFile $file, string $message): void
+    {
+        $file->update([
+            'status'        => 'failed',
+            'error_message' => $message,
+        ]);
+    }
+
+    /**
+     * Read one CSV record, pinning the escape character so PHP 8.4 does not emit
+     * a deprecation for the implicit default.
+     *
+     * @return list<string|null>|false
+     */
+    protected function readCsvRow($stream): array|false
+    {
+        return fgetcsv($stream, 0, ',', '"', '\\');
+    }
+
+    /**
+     * @param  list<string|null>  $row
+     */
+    protected function isBlankRow(array $row): bool
+    {
+        return $row === [] || (count($row) === 1 && ($row[0] === null || trim((string) $row[0]) === ''));
+    }
+
+    /**
+     * Reconcile the header row found in the file with the header row the importer
+     * declares. Strips the UTF-8 BOM Excel prepends, trims stray whitespace, and
+     * matches case-insensitively — mapping each match back to the importer's
+     * canonical spelling so row keys line up with rules() and map().
+     *
+     * Column order is not significant; unknown columns are preserved and ignored
+     * downstream.
+     *
+     * @param  list<string|null>  $rawHeaders
+     * @param  list<string>  $expected
+     * @return list<string>
+     */
+    protected function normalizeHeaders(array $rawHeaders, array $expected): array
+    {
+        $canonical = [];
+        foreach ($expected as $name) {
+            $canonical[mb_strtolower(trim($name))] = $name;
+        }
+
+        $headers = [];
+        foreach ($rawHeaders as $index => $header) {
+            $header = (string) $header;
+
+            if ($index === 0 && str_starts_with($header, self::UTF8_BOM)) {
+                $header = substr($header, strlen(self::UTF8_BOM));
+            }
+
+            $header = trim($header);
+            $headers[] = $canonical[mb_strtolower($header)] ?? $header;
+        }
+
+        return $headers;
     }
 
     // src/Http/Controllers/ImportExportController.php
