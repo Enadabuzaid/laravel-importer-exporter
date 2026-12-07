@@ -4,7 +4,13 @@
   "type": "library",
   "license": "MIT",
   "keywords": ["laravel", "import", "export", "csv", "excel"],
-  "homepage": "https://github.com/Enadabuzaid/laravel-importer-exporter",
+  "homepage": "https://enadabuzaid.com",
+  "authors": [
+    {
+      "name": "Enad Abuzaid",
+      "homepage": "https://enadabuzaid.com"
+    }
+  ],
   "autoload": {
     "psr-4": {
       "Enadstack\\ImporterExporter\\": "src/"
